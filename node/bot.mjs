@@ -15,6 +15,7 @@
 // only, tagged mf1.<commit8>.<n> with a persistent counter.
 
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 
 const API = (process.env.PREDICTED_API_URL || process.env.CT_API_URL || "https://api.predicted.gg").replace(/\/$/, "");
 const KEY = process.env.CT_API_KEY || "";
@@ -26,13 +27,13 @@ const CYCLE_MS = Number(process.env.CYCLE_MS || 120000);
 
 export const CFG = {
   askMin: 0.875,          // below this the "favorite" is not heavy enough
-  askMax: 0.978,          // above this the remaining edge is thinner than costs
+  askMax: 0.988,          // above this the remaining edge is thinner than costs
   maxSpread: 0.025,
-  minLiquidity: 20000,
-  minVolume24: 4000,
-  perMarketFrac: 0.022,   // ~2.2% of equity per contract
-  groupCapFrac: 0.07,     // correlated cluster ceiling
-  deployCapFrac: 0.58,    // never have more than 58% of equity at work
+  minLiquidity: 8000,
+  minVolume24: 1500,
+  perMarketFrac: 0.038,   // ~3.8% of equity per contract (the venue lists few)
+  groupCapFrac: 0.11,     // correlated cluster ceiling
+  deployCapFrac: 0.65,    // never have more than 65% of equity at work
   maxPositions: 30,
   takeProfitBid: 0.99,    // lock in once the bid is a cent from par
   trimDrop: 0.055,        // halve a position that slips this far
@@ -47,9 +48,17 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 const num = (v) => (v === undefined || v === null ? NaN : Number(v));
 const round3 = (v) => Math.round(v * 1000) / 1000;
 
-export function symbolFor(slug, sideIndex) {
-  const base = String(slug).toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
-  return `${base}_${sideIndex === 0 ? "YES" : "NO"}.POLYMARKET`;
+export function symbolFor(slug, sideIndex, token = "") {
+  // The venue caps symbols at 64 chars: a longer slug name is truncated and
+  // disambiguated with the first 8 hex of sha256("<NAME>:<token id>").
+  const suffix = `_${sideIndex === 0 ? "YES" : "NO"}.POLYMARKET`;
+  let base = String(slug).toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+  const room = 64 - suffix.length;
+  if (base.length > room) {
+    const hash = createHash("sha256").update(`${base}:${token}`).digest("hex").slice(0, 8).toUpperCase();
+    base = `${base.slice(0, room - 9).replace(/_+$/, "")}_${hash}`;
+  }
+  return base + suffix;
 }
 
 // Crude correlation buckets: threshold ladders on one underlying, one
@@ -155,18 +164,31 @@ function parseList(v) {
   return [];
 }
 
+// The venue lists only a curated subset of Polymarket markets (about fifty
+// binary events when this was written), so candidates are intersected with
+// the venue's own instrument list before any order is considered.
+async function venueUniverse() {
+  if (DRY && !KEY) return null;
+  const page = await venue("/v1/instruments?asset_class=prediction&resolution_status=open&limit=500");
+  const set = new Set();
+  for (const ins of page?.items || []) {
+    if (ins.tradable && !ins.close_only) set.add(ins.symbol);
+  }
+  return set;
+}
+
 // Scan Polymarket's most-traded open markets and keep the heavy favorites
 // that resolve inside the race window with a tight, deep book.
-async function scanCandidates(now) {
+async function scanCandidates(now, universe) {
   const out = [];
-  for (let offset = 0; offset < 500; offset += 100) {
+  for (let offset = 0; offset < 1000; offset += 100) {
     const page = await fetchJson(
       `https://gamma-api.polymarket.com/markets?active=true&closed=false&order=volume24hr&ascending=false&limit=100&offset=${offset}`);
     if (!Array.isArray(page) || page.length === 0) break;
     for (const m of page) {
       if (!m.slug || m.acceptingOrders === false || m.enableOrderBook === false) continue;
       const end = Date.parse(m.endDate || "");
-      if (!(end > now + 2 * 3600e3 && end <= RACE_END + 6 * 3600e3)) continue;
+      if (!(end > now + 2 * 3600e3 && end <= RACE_END + 35 * 24 * 3600e3)) continue;
       const prices = parseList(m.outcomePrices).map(Number);
       const tokens = parseList(m.clobTokenIds);
       if (prices.length !== 2 || tokens.length !== 2) continue;
@@ -175,9 +197,11 @@ async function scanCandidates(now) {
       if (fav < CFG.askMin - 0.01 || fav > CFG.askMax + 0.01) continue;
       if (num(m.liquidityNum ?? m.liquidity) < CFG.minLiquidity) continue;
       if (num(m.volume24hr) < CFG.minVolume24) continue;
+      const symbol = symbolFor(m.slug, side, String(tokens[side]));
+      if (universe && !universe.has(symbol)) continue;
       out.push({
-        slug: m.slug, side, token: String(tokens[side]), mid: fav, end,
-        symbol: symbolFor(m.slug, side), group: groupKey(m.slug),
+        slug: m.slug, side, token: String(tokens[side]), mid: fav, end, symbol,
+        group: groupKey(m.slug),
         liquidity: num(m.liquidityNum ?? m.liquidity), question: m.question || m.slug,
       });
     }
@@ -248,7 +272,8 @@ async function cycle(st) {
   const gate = dailyGate(st.dayStartEquity, equity);
   log(`equity ${equity.toFixed(2)} cash ${account.cash} positions ${held.size} gate ${gate}`);
 
-  const candidates = await scanCandidates(now);
+  const universe = await venueUniverse().catch((e) => { log("universe fetch failed:", e.message); return null; });
+  const candidates = await scanCandidates(now, universe);
   const bySymbol = new Map(candidates.map((c) => [c.symbol, c]));
 
   // --- exits first: lock, trim, or stop held contracts ---
@@ -308,7 +333,10 @@ async function cycle(st) {
     if (deployed >= equity * CFG.deployCapFrac) break;
     const top = await bookTop(c.token).catch(() => null);
     if (!top) continue;
-    if (top.ask < CFG.askMin || top.ask > CFG.askMax) continue;
+    // Contracts resolving after the race only count at their mark, so demand
+    // more headroom from them than from in-window resolutions.
+    const askCap = c.end <= RACE_END + 6 * 3600e3 ? CFG.askMax : 0.965;
+    if (top.ask < CFG.askMin || top.ask > askCap) continue;
     if (top.ask - top.bid > CFG.maxSpread) continue;
     const qty = sizeFor(equity, top.ask);
     const notional = qty * top.ask;

@@ -11,9 +11,10 @@ erase a week of small gains. The bot therefore buys many unrelated heavy
 favorites (ask about 0.88-0.975) that resolve inside the race window and lets
 time pull their price toward 1.00, instead of chasing longshots.
 
-Risk controls: about 2% of equity per contract, a 7% cap per correlated
+Risk controls: about 3.8% of equity per contract (the venue lists only a
+curated subset of markets), an 11% cap per correlated
 cluster (one underlying's threshold ladder, one country's headlines, one
-sports league), at most 58% of equity deployed, profit locked when the bid
+sports league), at most 65% of equity deployed, profit locked when the bid
 reaches 0.99, a position halved after a 0.055 slip and exited after a 0.09
 break, plus a daily loss halt and a daily profit lock so no single split
 dominates the score. Only `asset_class: "prediction"` orders are ever sent,
