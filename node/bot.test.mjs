@@ -1,6 +1,6 @@
 // Local assertions for the harvest bot's safety gates. Run: node node/bot.test.mjs
 import assert from "node:assert";
-import { symbolFor, groupKey, tagFor, assertPredictionOrder, sizeFor, exitDecision, dailyGate, CFG } from "./bot.mjs";
+import { symbolFor, groupKey, tagFor, assertPredictionOrder, sizeFor, exitDecision, dailyGate, snapPrice, CFG } from "./bot.mjs";
 
 // Symbol mapping matches the venue's <MARKET>_YES|NO.POLYMARKET shape.
 assert.equal(symbolFor("will-the-us-invade-cuba-in-2026", 1), "WILL_THE_US_INVADE_CUBA_IN_2026_NO.POLYMARKET");
@@ -47,5 +47,10 @@ assert.equal(dailyGate(100000, 98700), "loss-halt");
 assert.equal(dailyGate(100000, 101300), "profit-lock");
 assert.equal(dailyGate(100000, 100400), "open");
 assert.ok(CFG.deployCapFrac <= 0.7 && CFG.groupCapFrac < CFG.deployCapFrac);
+
+// Limit prices snap onto the instrument's tick (0.01 on some contracts).
+assert.equal(snapPrice(0.923, 0.01, "up"), 0.93);
+assert.equal(snapPrice(0.917, 0.01, "down"), 0.91);
+assert.equal(snapPrice(0.941, 0.001, "up"), 0.941);
 
 console.log("all bot gate assertions passed");

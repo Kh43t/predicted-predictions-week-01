@@ -170,11 +170,18 @@ function parseList(v) {
 async function venueUniverse() {
   if (DRY && !KEY) return null;
   const page = await venue("/v1/instruments?asset_class=prediction&resolution_status=open&limit=500");
-  const set = new Set();
+  const map = new Map();
   for (const ins of page?.items || []) {
-    if (ins.tradable && !ins.close_only) set.add(ins.symbol);
+    // Some contracts tick in 0.01, others 0.001; a limit off-tick is refused.
+    if (ins.tradable && !ins.close_only) map.set(ins.symbol, num(ins.price_increment) || 0.001);
   }
-  return set;
+  return map;
+}
+
+export function snapPrice(price, increment, direction) {
+  const steps = price / increment;
+  const snapped = (direction === "up" ? Math.ceil(steps - 1e-9) : Math.floor(steps + 1e-9)) * increment;
+  return Math.round(snapped * 10000) / 10000;
 }
 
 // Scan Polymarket's most-traded open markets and keep the heavy favorites
@@ -199,8 +206,9 @@ async function scanCandidates(now, universe) {
       if (num(m.volume24hr) < CFG.minVolume24) continue;
       const symbol = symbolFor(m.slug, side, String(tokens[side]));
       if (universe && !universe.has(symbol)) continue;
+      const increment = universe?.get(symbol) || 0.001;
       out.push({
-        slug: m.slug, side, token: String(tokens[side]), mid: fav, end, symbol,
+        slug: m.slug, side, token: String(tokens[side]), mid: fav, end, symbol, increment,
         group: groupKey(m.slug),
         liquidity: num(m.liquidityNum ?? m.liquidity), question: m.question || m.slug,
       });
@@ -292,9 +300,11 @@ async function cycle(st) {
     const qty = decision === "trim" ? Math.floor(heldQty / 2 * 100) / 100 : heldQty;
     if (qty < 5) continue;
     log("exit", decision, symbol, "bid", top.bid, "entry", entry, "qty", qty);
+    const increment = universe?.get(symbol) || meta?.increment || 0.001;
     const res = await placeOrder(st, equity, {
       symbol, asset_class: "prediction", side: "sell", type: "limit",
-      time_in_force: "gtc", qty: String(qty), limit_price: String(round3(Math.max(0.01, top.bid - 0.003))),
+      time_in_force: "gtc", qty: String(qty),
+      limit_price: String(snapPrice(Math.max(0.01, top.bid - 0.003), increment, "down")),
       position_effect: "close",
     });
     if (res && meta) {
@@ -329,7 +339,7 @@ async function cycle(st) {
   let opened = 0;
   for (const c of candidates) {
     if (held.size + opened >= CFG.maxPositions) break;
-    if (held.has(c.symbol) || st.pending[c.symbol] || st.disabled[c.symbol]) continue;
+    if (st.pending[c.symbol] || st.disabled[c.symbol]) continue;
     if (deployed >= equity * CFG.deployCapFrac) break;
     const top = await bookTop(c.token).catch(() => null);
     if (!top) continue;
@@ -338,7 +348,15 @@ async function cycle(st) {
     const askCap = c.end <= RACE_END + 6 * 3600e3 ? CFG.askMax : 0.965;
     if (top.ask < CFG.askMin || top.ask > askCap) continue;
     if (top.ask - top.bid > CFG.maxSpread) continue;
-    const qty = sizeFor(equity, top.ask);
+    // Scale in over two tranches: the first buy takes about 55% of the target
+    // size, a later cycle tops up a position still under 80% of target. This
+    // halves the cost of a bad first print in a thin book.
+    const targetQty = sizeFor(equity, top.ask);
+    const heldQty = held.has(c.symbol) ? num(held.get(c.symbol).qty) : 0;
+    if (heldQty >= targetQty * 0.8) continue;
+    const qty = heldQty > 0
+      ? Math.floor((targetQty - heldQty) * 100) / 100
+      : Math.floor(targetQty * 0.55 * 100) / 100;
     const notional = qty * top.ask;
     if (qty < 5 || top.askDepth < qty * 0.4) continue;
     if ((groupExposure[c.group] || 0) + notional > equity * CFG.groupCapFrac) continue;
@@ -349,14 +367,18 @@ async function cycle(st) {
     const res = await placeOrder(st, equity, {
       symbol: c.symbol, asset_class: "prediction", side: "buy", type: "limit",
       time_in_force: "gtc", qty: String(qty),
-      limit_price: String(round3(Math.min(0.99, top.ask + 0.003))),
+      limit_price: String(snapPrice(Math.min(0.99, top.ask + 0.003), c.increment, "up")),
       position_effect: "open",
     });
     if (res) {
-      opened += 1;
+      if (heldQty === 0) opened += 1;
       deployed += notional;
       groupExposure[c.group] = (groupExposure[c.group] || 0) + notional;
-      st.entries[c.symbol] = { entryPrice: top.ask, token: c.token, group: c.group, slug: c.slug, at: now, trimmed: false };
+      const prev = st.entries[c.symbol];
+      st.entries[c.symbol] = {
+        entryPrice: prev?.entryPrice ?? top.ask, token: c.token, group: c.group,
+        slug: c.slug, at: prev?.at ?? now, trimmed: prev?.trimmed ?? false, increment: c.increment,
+      };
       if (res.order?.id && res.order.status !== "filled") {
         st.pending[c.symbol] = { orderId: res.order.id, at: now };
       }
